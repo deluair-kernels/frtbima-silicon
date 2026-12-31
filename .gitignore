@@ -1,0 +1,27 @@
+# Runner/harness artifacts (never commit)
+.prompt.txt
+.run.log
+.runner.sh
+.status
+
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+target/
+
+# Compiled C baseline binaries (rebuilt locally by verify.sh)
+baselines/c/frtbima_c
+baselines/c/frtbima_c_scalar
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.tmp
+*.bin
