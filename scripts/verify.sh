@@ -6,14 +6,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# Resolve Python interpreter with numpy/scipy/pytest available
-PY="${PYTHON_BIN:-/usr/local/bin/python3.13}"
-if ! "$PY" -c "import numpy, scipy, pytest" >/dev/null 2>&1; then
-    PY="$(command -v python3)"
+PY="${PYTHON_BIN:-python3}"
+if [[ -z "${PYTHON_BIN:-}" ]] && ! "$PY" -c "import numpy, scipy, pytest" 2>/dev/null; then
+    export PYTHON_BIN=python
+    exec uv run --no-project --with numpy --with scipy --with pytest --with ruff bash scripts/verify.sh
 fi
+export PYTHONPATH="$ROOT"
+"$PY" -c "import numpy, scipy, pytest"
 
 echo "=== Gate 1: Rebuild Raw ARM64+NEON Mach-O & Matched C -O3 Baselines ==="
-PYTHONPATH="$ROOT" "$PY" silicon/build_frtbima.py
+"$PY" silicon/build_frtbima.py
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/frtbima_c.c -o baselines/c/frtbima_c -lm
 clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror baselines/c/frtbima_c.c -o baselines/c/frtbima_c_scalar -lm
 
@@ -23,6 +25,10 @@ echo "dist/frtbima_arm64 size: ${SIZE} bytes"
 test "$SIZE" -ge 16384
 test "$SIZE" -le 32768
 codesign -vvv dist/frtbima_arm64
+for baseline in baselines/c/frtbima_c baselines/c/frtbima_c_scalar; do
+    test -x "$baseline"
+    file "$baseline" | grep -F 'Mach-O 64-bit executable arm64'
+done
 NM_OUT=$(nm -u dist/frtbima_arm64 2>/dev/null)
 test -z "$NM_OUT"
 NEON_COUNT=$(otool -tvj dist/frtbima_arm64 | grep -c '\.2d\|\.16b' || true)
@@ -37,39 +43,11 @@ test "$ANY_X18" -eq 0
 test "$BAD_SP" -eq 0
 test "$BAD_LONG" -eq 0
 
-echo "=== Gate 3: Verify Rebuilt ARM64 SHA-256 1:1 Against Benchmark Receipt ==="
-"$PY" - <<'PY'
-import hashlib, json, os, pathlib, struct, sys
-
-root = pathlib.Path(".")
-bench = json.loads((root / "data" / "benchmark_results.json").read_text(encoding="utf-8"))
-for key in ("arm64", "c_native", "c_scalar"):
-    entry = bench["binaries"][key]
-    p = root / entry["path"]
-    if not p.is_file() or not os.access(p, os.X_OK):
-        print(f"ERROR: {key} ({entry['path']}) missing or not executable", file=sys.stderr)
-        sys.exit(1)
-    raw = p.read_bytes()
-    sha = hashlib.sha256(raw).hexdigest()
-    if key == "arm64":
-        if len(raw) != entry["size_bytes"] or sha != entry["sha256"]:
-            print(
-                f"ERROR: arm64 mismatch: disk={len(raw)}B/{sha} vs receipt={entry['size_bytes']}B/{entry['sha256']}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        print(f"  {key:8s} ({entry['path']}): {len(raw):,} B sha256={sha[:16]}... EXACT MATCH")
-    else:
-        magic, cputype = struct.unpack_from("<II", raw, 0)
-        if magic != 0xFEEDFACF or cputype != 0x0100000C:
-            print(f"ERROR: {key} is not an arm64 Mach-O binary", file=sys.stderr)
-            sys.exit(1)
-        status = "EXACT MATCH" if sha == entry["sha256"] else "REBUILT (host clang/SDK)"
-        print(f"  {key:8s} ({entry['path']}): {len(raw):,} B sha256={sha[:16]}... {status}")
-PY
+echo "=== Gate 3: Replay real books, verify receipt, sources, parity and README ==="
+"$PY" scripts/benchmark.py --check
 
 echo "=== Gate 4: Full Analytical Identity, 3-Way Parity & Safety Pytest Suite ==="
-PYTHONPATH="$ROOT" "$PY" -m pytest -v tests/
+"$PY" -m pytest -q tests/
 
 echo "=== Gate 5: Static Lint (ruff) ==="
 if command -v ruff >/dev/null 2>&1; then
@@ -82,9 +60,24 @@ echo "=== Gate 6: Local-Only CI Guard (Zero Hosted GitHub Actions) ==="
 test ! -d "$ROOT/.github/workflows"
 test -z "$(find "$ROOT" -maxdepth 3 -path '*/.github/workflows/*' 2>/dev/null || true)"
 
+"$PY" - <<'CHECK'
+import pathlib
+import subprocess
+
+junk = {".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md",
+        "target", "__pycache__"}
+paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+for name in filter(None, paths):
+    path = pathlib.Path(name)
+    if junk.intersection(path.parts) or path.suffix in {".DONE", ".log", ".dta"}:
+        raise SystemExit(f"Tracked runner artifact: {name}")
+    if path.stat().st_size > 3_000_000:
+        raise SystemExit(f"Oversized file: {name}")
+CHECK
+
 echo "=== Gate 7: Secret & Personal-Path Leak Scan ==="
-LEAKS=$(grep -rnE '(/Users/[a-zA-Z0-9._-]+|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' \
-    silicon/ baselines/ scripts/ tests/ docs/ data/ README.md pyproject.toml 2>/dev/null || true)
+LEAKS=$(grep -rInE '(/Users/[a-zA-Z0-9._-]+|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' \
+    silicon/ baselines/c/frtbima_c.c scripts/ tests/ docs/ data/ benchmarks/ README.md pyproject.toml 2>/dev/null || true)
 if [ -n "$LEAKS" ]; then
     echo "ERROR: Secret or personal path leak detected:"
     echo "$LEAKS"

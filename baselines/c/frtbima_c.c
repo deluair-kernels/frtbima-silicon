@@ -6,8 +6,8 @@
  *   1. Multi-horizon liquidity-adjusted ES (10/20/40/60/120d), rolling stress
  *      window selection, full/reduced scaling, and MAR33.15 IMCC.
  *   2. Non-Modellable Risk Factor (NMRF) Stress ES aggregation (MAR33.16-18).
- *   3. P&L Attribution Test (PLAT): midrank Spearman + 2-sample KS + MAR32.7 zone.
- *   4. VaR/ES backtesting: MAR33.42 multiplier, Kupiec POF, Christoffersen IND/CC,
+ *   3. P&L Attribution Test (PLAT): midrank Spearman + 2-sample KS + MAR32.40 zone.
+ *   4. VaR/ES backtesting: MAR32.9 multiplier, Kupiec POF, Christoffersen IND/CC,
  *      and Acerbi-Szekely Z1/Z2.
  */
 
@@ -130,6 +130,12 @@ static double es_one_bucket(const double *src_pnl, uint64_t n, double *scratch, 
     return es > 0.0 ? es : 0.0;
 }
 
+static inline double cascade(const double b[5]) {
+    double a = b[0] * b[0] + 2.0 * (b[2] * b[2]);
+    double c = b[1] * b[1] + 2.0 * (b[3] * b[3]);
+    return sqrt(fma(6.0, b[4] * b[4], a + c));
+}
+
 static double lh_es_5buckets(
     const double *base,
     uint64_t W,
@@ -145,8 +151,7 @@ static double lh_es_5buckets(
     if (out_buckets != NULL) {
         for (int j = 0; j < 5; j++) out_buckets[j] = b[j];
     }
-    double acc = b[0] * b[0] + b[1] * b[1] + 2.0 * (b[2] * b[2] + b[3] * b[3]) + 6.0 * b[4] * b[4];
-    return sqrt(acc);
+    return cascade(b);
 }
 
 static void heapsort_pairs(PairF64U64 *a, uint64_t n) {
@@ -246,6 +251,8 @@ static void eval_plat(
     while (i < W && j < W) {
         double vh = ph[i].val;
         double vr = pr[j].val;
+        if (isnan(vh)) { i++; continue; }
+        if (isnan(vr)) { j++; continue; }
         if (vh < vr) {
             while (i < W && ph[i].val == vh) i++;
         } else if (vh > vr) {
@@ -407,7 +414,11 @@ int main(int argc, char **argv) {
     if (n_nmrf > 0 && M < 1) return 3;
     if (!(es_alpha > 0.0 && es_alpha < 1.0) || !(var_alpha > 0.0 && var_alpha < 1.0)) return 3;
 
-    uint64_t per_desk_dbl = 15ULL * W + 5ULL * H + 5ULL + n_nmrf * (1ULL + (uint64_t)M);
+    if (1.0 - es_alpha == 1.0 || 1.0 - var_alpha == 1.0) return 3;
+    uint64_t base = 15ULL * W + 5ULL * H + 5ULL;
+    uint64_t available = (in_size - 64) / 8 / n_desks;
+    if (available < base || n_nmrf > (available - base) / (1ULL + M)) return 3;
+    uint64_t per_desk_dbl = base + n_nmrf * (1ULL + M);
     uint64_t expected_in = 64ULL + (uint64_t)n_desks * per_desk_dbl * 8ULL;
     if ((uint64_t)in_size != expected_in) return 3;
 
@@ -443,8 +454,22 @@ int main(int argc, char **argv) {
 
         double best_es_rs = -1.0;
         uint64_t best_start = 0;
+        double cutoff[5], cached[5];
+        int daily = stride == 1 && (uint64_t)(q_es * W) == 6;
         for (uint64_t s = 0; s + W <= H; s += stride) {
-            double es_w = lh_es_5buckets(cur + s, W, H, es_buf, NULL, q_es);
+            double es_w;
+            if (daily) {
+                for (int j = 0; j < 5; ++j) {
+                    const double *row = cur + s + (uint64_t)j * H;
+                    if (s && ((row[-1] > cutoff[j] && row[W-1] > cutoff[j])
+                              || row[-1] == row[W-1])) continue;
+                    cached[j] = es_one_bucket(row, W, es_buf, q_es);
+                    cutoff[j] = -es_buf[6];
+                }
+                es_w = cascade(cached);
+            } else {
+                es_w = lh_es_5buckets(cur + s, W, H, es_buf, NULL, q_es);
+            }
             if (es_w > best_es_rs) {
                 best_es_rs = es_w;
                 best_start = s;
@@ -452,7 +477,8 @@ int main(int argc, char **argv) {
         }
         cur += 5ULL * H;
 
-        double ratio = (es_rc > 0.0) ? (es_fc / es_rc) : 0.0;
+        if (es_rc == 0.0 && (es_fc > 0.0 || best_es_rs > 0.0)) return 3;
+        double ratio = (es_rc > 0.0) ? fmax(1.0, es_fc / es_rc) : 0.0;
         double es_scaled = best_es_rs * ratio;
 
         double class_sum = 0.0;
@@ -504,7 +530,7 @@ int main(int argc, char **argv) {
             ses_cr = sqrt(cr_sq);
             ses_eq = sqrt(eq_sq);
             ses_oth = sqrt(other_sq);
-            ses_total = sqrt(cr_sq + eq_sq + other_sq);
+            ses_total = ses_cr + ses_eq + ses_oth;
         }
         memcpy(out_d + 96, &ses_total, 8);
         memcpy(out_d + 104, &ses_cr, 8);

@@ -142,6 +142,10 @@ class BatchOutput:
 
 
 def validate_config(cfg: BatchConfig, n_desks: int) -> None:
+    dims = (n_desks, cfg.window_len, cfg.hist_len, cfg.stress_stride, cfg.n_nmrf_idio_cr,
+            cfg.n_nmrf_idio_eq, cfg.n_nmrf_other, cfg.nmrf_scenarios)
+    if any(not isinstance(x, (int, np.integer)) or not 0 <= x < 2**32 for x in dims):
+        raise ValueError("FIMA dimensions must be unsigned 32-bit integers")
     if n_desks < 1:
         raise ValueError("n_desks must be >= 1")
     if cfg.window_len < 2:
@@ -154,9 +158,9 @@ def validate_config(cfg: BatchConfig, n_desks: int) -> None:
         raise ValueError("NMRF counts must be >= 0")
     if cfg.n_nmrf > 0 and cfg.nmrf_scenarios < 1:
         raise ValueError("nmrf_scenarios must be >= 1 when n_nmrf > 0")
-    if not (0.0 < cfg.es_alpha < 1.0):
+    if not (0.0 < 1.0 - cfg.es_alpha < 1.0):
         raise ValueError("es_alpha must lie strictly in (0, 1)")
-    if not (0.0 < cfg.var_alpha < 1.0):
+    if not (0.0 < 1.0 - cfg.var_alpha < 1.0):
         raise ValueError("var_alpha must lie strictly in (0, 1)")
 
 
@@ -309,12 +313,22 @@ def unpack_output(raw: bytes) -> BatchOutput:
     )
 
 
+def validate_values(desks: list[DeskInput]) -> None:
+    for i, desk in enumerate(desks):
+        for field in dataclasses.fields(desk):
+            if not np.isfinite(getattr(desk, field.name)).all():
+                raise ValueError(f"desk {i}: nonfinite {field.name}")
+        if np.any(desk.bt_es <= 0) or np.any(desk.nmrf_lh_days < 0):
+            raise ValueError(f"desk {i}: require positive ES forecasts and nonnegative horizons")
+
+
 def run_binary(
     binary_path: pathlib.Path | str,
     cfg: BatchConfig,
     desks: list[DeskInput],
 ) -> BatchOutput:
     """Pack inputs, run a FIMA v1 binary (ARM64 or C), and unpack results."""
+    validate_values(desks)
     payload = pack_batch(cfg, desks)
     with tempfile.TemporaryDirectory(prefix="frtbima_") as td:
         in_p = pathlib.Path(td) / "in.bin"

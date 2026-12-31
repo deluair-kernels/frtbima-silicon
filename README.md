@@ -1,89 +1,70 @@
 # frtbima-silicon
 
-Zero-dependency Apple Silicon ARM64+NEON Mach-O engine for **Basel III FRTB Internal Models Approach (BCBS MAR30–33)** — matching Bloomberg MARS FRTB-IMA workflows in a **16.24 KiB** (`16,634`-byte) standalone executable emitted directly from pure Python stdlib with inline SHA-256 `LC_CODE_SIGNATURE` and zero `clang`, `as`, `ld`, `libc`, or `libm` dependencies.
+A standalone Apple Silicon kernel for liquidity-adjusted expected shortfall (ES), stress-window selection, non-modellable risk factor (NMRF) aggregation, P&L attribution (PLA) and VaR/ES backtesting. Python emits the 16,634-byte ARM64+NEON Mach-O executable from the standard library. It uses direct XNU system calls and has no external symbols. The Python data adapter and statistical reference use NumPy and SciPy.
 
-## Regulatory Scope (BCBS MAR30–33)
+## What the historical book shows
 
-Every desk sweep evaluates all four FRTB-IMA regulatory modules in a single zero-copy `mmap` pass:
+The [October 2026 French industry panel](data/MANIFEST.md) contains 330,652 daily returns across 49 industries from 2000-01-03 through 2026-10-30. We constructed one portfolio per industry. These are illustrative equity portfolios with assumed liquidity horizons. The returns come from the public data, and the desk weights, reduced models and residual stress scenarios are ours.
 
-1. **Multi-Horizon Liquidity-Adjusted Expected Shortfall & IMCC (MAR33.4–33.15):**
-   - Exact Acerbi–Tasche (2002) discrete tail Expected Shortfall at configurable confidence $\alpha$ (default $97.5\%$, $m = (1-\alpha)W$).
-   - Five regulatory liquidity horizons $LH \in \{10, 20, 40, 60, 120\}$ days combined via the MAR33.4 square-root cascade:
-     $$\mathrm{ES}_{\text{LH}} = \sqrt{\mathrm{ES}_{10}^2 + \mathrm{ES}_{20}^2 + 2\,\mathrm{ES}_{40}^2 + 2\,\mathrm{ES}_{60}^2 + 6\,\mathrm{ES}_{120}^2}$$
-   - Sliding historical stress-window search (`red_hist_pnl[5][H]` with configurable stride $S$) locating `stress_start_idx`, reduced-to-full scaling $\mathrm{IMCC}(C) = \mathrm{ES}_{R,S} \cdot (\mathrm{ES}_{F,C}/\mathrm{ES}_{R,C})$, and aggregate $\mathrm{IMCC} = 0.5\,\mathrm{IMCC}(C) + 0.5\sum_{i=1}^5 \mathrm{IMCC}(C_i)$.
-2. **Non-Modellable Risk Factors (NMRF) Stress Expected Shortfall (MAR33.16–33.18):**
-   - Per-factor stress ES with MAR33.16 20-day minimum liquidity horizon floor $\sqrt{\max(LH_m, 20)/10}$.
-   - NEON 2-wide aggregation across zero-correlation idiosyncratic credit and equity buckets plus the $\rho = 0.6$ non-idiosyncratic bucket:
-     $$\mathrm{SES} = \sqrt{\sum_i \mathrm{ISES}_{\text{cr}, i}^2 + \sum_j \mathrm{ISES}_{\text{eq}, j}^2 + 0.36\left(\sum_k \mathrm{ISES}_k\right)^2 + 0.64\sum_k \mathrm{ISES}_k^2}$$
-3. **Desk-Level P&L Attribution Test (PLAT, MAR32.4–32.10):**
-   - Iterative $O(W\log W)$ HeapSort on 16-byte `(f64, u64)` NEON-loadable pairs, exact tie-averaged midranks, NEON 2-wide Pearson correlation ($\rho_S$), and exact tie-aware two-pointer two-sample Kolmogorov–Smirnov statistic ($D_{KS}$).
-   - Traffic-light classification: **Green** ($\rho_S > 0.80 \land D_{KS} < 0.09$), **Red** ($\rho_S < 0.70 \lor D_{KS} > 0.12 \lor \mathrm{NaN}$), else **Amber**.
-4. **Regulatory VaR & ES Backtesting (MAR32.16–32.40, MAR33.42):**
-   - Single-pass NEON 2-wide breach scan ($-X_t > \mathrm{VaR}_t$) producing exception count $x$, first-order Markov transition counts $(n_{00}, n_{01}, n_{10}, n_{11})$, Basel traffic-light zone, and MAR33.42 capital multiplier $m_c \in [1.50, 2.00]$.
-   - Inline `< 1 ULP` Cody–Waite + Horner `_ln_f64` (zero `libm`) for exact Kupiec (1995) $\mathrm{LR}_{\text{POF}}$, Christoffersen (1998) $\mathrm{LR}_{\text{IND}} / \mathrm{LR}_{\text{CC}}$, and Acerbi–Szekely (2014) $Z_1, Z_2$.
+Of the 49 portfolios, **46** selected a stress window ending 2020-03-23 and **3** selected one ending 2008-11-20. The PLA screen classified **10 green, 18 amber and 21 red**. Chips had a rank correlation above 0.80 but failed the distribution test with KS of 0.144. In nine portfolios, including Oil, the reduced ES exceeded the full ES. The scaling floor kept their stressed ES from falling.
 
-## Verified Same-Host Benchmarks (Apple M4)
+## Same-host results
 
-All measurements recorded on **Apple M4** (`macOS-26.7.5-arm64`, Python `3.13.3`, NumPy `2.2.6`, SciPy `1.15.3`, Apple clang `21.0.0`) using hardware `CNTVCT_EL0` (`24 MHz`) kernel timers. Full JSON receipts and binary SHA-256 digests live in [data/benchmark_results.json](data/benchmark_results.json).
+The first table compares identical prepared inputs. The second shows selected daily-stride results as of 2026-10-30. ES and SES are percentages of initial portfolio value. The date range covers the endpoints of the overlapping ten-session scenarios in each selected window. [Full results](benchmarks/results.json) include every portfolio, exact timings, hashes and errors.
 
-| Workload | Total ES Evals | Raw ARM64+NEON (`16.2 KiB`) | `clang -O3 -mcpu=native` (`33.4 KiB`) | `clang -O3` Scalar | Python / NumPy / SciPy | Speedup vs C `-O3` | Speedup vs Python/SciPy | Max Abs Error |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Daily 64-Desk Sweep** (`W=250, H=500, s=5`) | 18,240 | **5.334 ms** (`83.3 µs/desk`) | 8.186 ms | 8.180 ms | 103.678 ms | **1.54x** | **19.44x** | `8.53e-14` |
-| **Tier-1 256-Desk Sweep** (`W=250, H=750, s=5`) | 136,960 | **37.255 ms** (`145.5 µs/desk`) | 66.317 ms | 69.201 ms | 776.202 ms | **1.78x** | **20.83x** | `8.53e-14` |
-| **5-Yr Daily Stress Calib.** (`64 desks, H=1250, s=1`) | 322,240 | **72.882 ms** (min `64.39 ms`) | 108.569 ms | 108.407 ms | 1,787.242 ms | **1.49x** | **24.52x** | `8.53e-14` |
+| Stride | Windows | Engine | Median ms | ARM speedup | Max abs. difference | Checksum difference |
+|---:|---:|---|---:|---:|---:|---:|
+| 1 | 293,510 | ARM64+NEON | 11.8439 | 1.00× | 0 | 0 |
+| 1 | 293,510 | Clang native | 32.2638 | 2.72× | 7.11e-15 | 0 |
+| 1 | 293,510 | NumPy/SciPy | 1358.4342 | 114.69× | 7.11e-15 | 0 |
+| 5 | 58,702 | ARM64+NEON | 34.1569 | 1.00× | 0 | 0 |
+| 5 | 58,702 | Clang native | 82.1153 | 2.40× | 7.11e-15 | 0 |
+| 5 | 58,702 | NumPy/SciPy | 281.9575 | 8.25× | 7.11e-15 | 0 |
 
-### Why Raw ARM64+NEON Beats `clang -O3 -mcpu=native` by 1.49x–1.78x
+| Focus | Full ES | Reduced ES | Stress ES | Scaled ES | SES | Spearman | KS | PLA | 99% breaches | Stress scenario end dates |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
+| Food | 7.526% | 5.966% | 28.577% | 36.050% | 5.728% | 0.8392 | 0.080 | Green | 1 | 2019-03-27 to 2020-03-23 |
+| Steel | 10.473% | 6.230% | 33.140% | 55.711% | 13.898% | 0.7873 | 0.100 | Amber | 5 | 2019-03-27 to 2020-03-23 |
+| Oil | 5.458% | 5.867% | 26.967% | 26.967% | 20.446% | 0.2420 | 0.148 | Red | 1 | 2019-03-27 to 2020-03-23 |
+| Chips | 6.087% | 8.141% | 37.922% | 37.922% | 17.203% | 0.8408 | 0.144 | Red | 3 | 2007-11-27 to 2008-11-20 |
+| Banks | 7.025% | 6.696% | 33.650% | 35.303% | 12.961% | 0.8345 | 0.044 | Green | 0 | 2019-03-27 to 2020-03-23 |
 
-For the Basel III regulatory window ($W = 250, \alpha = 0.975 \implies m = 6.25, k = 6$), `clang -O3` compiles the top-7 tail tracker as a scalar loop with an unpredictable inner insertion-sort branch (`~25` branch mispredictions per bucket) and L1 scratchpad traffic. `dist/frtbima_arm64` instead holds all 7 worst P&Ls strictly inside FP64 registers `d20..d26`, streams 4 doubles per iteration via 256-bit `ldp q16, q17, [x4], #32` and dual parallel `fminp.2d` reductions (zero `fneg`, zero NEON-to-GP `umov` stalls), and handles tail hits via a 12-instruction branchless `fmin`/`fmax` compare-exchange network.
+**Method.** Apple M5 Max, macOS 27.3.1, Apple Clang 21.0.0 with `-O3 -mcpu=native`, Python 3.12.14, NumPy 2.6.0 and SciPy 1.18.1. Rscript was absent from PATH. Each engine had one warm-up and nine timed runs per stride in rotating order. Speedup is the reference median divided by the ARM median. Native timers use each process's reported counter frequency (ARM 24 MHz, Clang 1 GHz). Python uses `perf_counter_ns`. The comparison covers the four calculations on prepared arrays, excluding file conversion, model fitting, residual period selection, process startup and output I/O. The receipt also records elapsed times around each invocation.
 
-### Binary Hygiene (`dist/frtbima_arm64`)
+Both native implementations reuse unchanged tails for daily steps. This makes the daily search faster than a five-session stride, which rescans each sampled window. The Python reference partitions blocks of sliding windows, sorts only the selected tails, computes SciPy midranks and compares empirical CDFs. Every run checks every field against ARM, including the winning start, zone codes and transition counts. The checksum sums IMCC plus SES over portfolios as a numerical check only. The maximum absolute tolerance is `1e-10`. No Bloomberg terminal or proprietary MARS calculations were benchmarked.
 
-- **Size:** `16,634` bytes (`1,524` ARM64 instructions, `48` NEON `.2d`/`.16b` instructions, `344` bytes rodata)
-- **External symbols (`nm -u`):** `0` (direct macOS XNU `svc #0x80` syscalls, zero `libc`/`libm`)
-- **Code signature (`codesign -vvv`):** Valid inline SHA-256 `LC_CODE_SIGNATURE`
-- **SHA-256:** `d61b270f0f7c3d43b636f9e26169bb3b090f1a4ea637bd510bc19c992165eb4a`
+## Run locally
 
-## Quickstart
+Use macOS on Apple Silicon with the command-line developer tools, Python 3.11+ and `uv`. Run these commands from the repository root.
 
 ```bash
-# 1. Build the standalone ARM64+NEON Mach-O binary from pure Python stdlib
-PYTHONPATH=. python3 silicon/build_frtbima.py
-
-# 2. Run the full 7-gate local verification suite (build, hygiene, SHA-256, 56 pytest tests, ruff, guards)
-bash scripts/verify.sh
-
-# 3. Re-run same-host benchmarks and regenerate data/benchmark_results.json
-PYTHONPATH=. python3 scripts/benchmark.py
+python3 -m silicon.build_frtbima
+uv run --no-project --with numpy --with scipy python -m silicon.empirical --industry Banks --inference
+./scripts/verify.sh
 ```
 
-### Python API Example
+Omit `--industry` for all portfolios. Pass a CSV or JSON path as the positional argument, optionally compressed with gzip. CSV needs a `date` column and at least five distinct return columns. JSON takes an array of objects with the same keys. Use strictly increasing ISO or YYYYMMDD dates and decimal simple returns. The adapter reports and excludes dates with missing values across the panel, including blanks, NaN, null and French sentinels. Horizons count retained sessions. At least 759 complete dates are needed.
 
-```python
-from silicon.protocol import BatchConfig, generate_synthetic_portfolio, run_binary
+For caller-supplied scenarios, use `BatchConfig`, `DeskInput` and `run_binary` in [silicon/protocol.py](silicon/protocol.py), or pass validated binary files directly as `dist/frtbima_arm64 input.bin output.bin`. The [ledger](docs/CODEBASE_LEDGER.md) describes the FIMA v1 layout and limitations.
 
-cfg = BatchConfig(
-    window_len=250,
-    hist_len=500,
-    stress_stride=5,
-    n_nmrf_idio_cr=4,
-    n_nmrf_idio_eq=4,
-    n_nmrf_other=12,
-    nmrf_scenarios=20,
-)
-desks = generate_synthetic_portfolio(64, cfg, seed=42)
-out = run_binary("dist/frtbima_arm64", cfg, desks)
-print(f"64 desks swept in {out.kernel_ms:.3f} ms | desk[0] IMCC={out.desks[0].imcc:.4f}, "
-      f"SES={out.desks[0].ses_total:.4f}, PLA zone={out.desks[0].pla_zone}")
+To remeasure, build the kernel first and run the following command. It recompiles C, overwrites the receipt and prints both tables. Update the README tables after a new measurement. Verification replays both workloads without changing the recorded timings.
+
+```bash
+uv run --no-project --with numpy --with scipy python -m scripts.benchmark
 ```
 
-## Honest Limits & Trade-Offs
+## Portfolio and risk conventions
 
-- **Platform:** `dist/frtbima_arm64` targets macOS Apple Silicon (ARM64 / XNU BSD syscall ABI). Linux/x86_64 users can run the symmetric C99 baseline (`baselines/c/frtbima_c.c`, adjusting `CNTVCT_EL0` if non-ARM64) or the NumPy/SciPy reference oracle (`silicon/oracle.py`).
-- **Single-threaded:** The kernel is deliberately single-core to keep binary size at 16.2 KiB and isolate per-core throughput; multi-desk batches parallelize trivially across processes/shards at the caller layer.
-- **Inputs assumed pre-generated:** Like Bloomberg MARS FRTB-IMA aggregation engines, this kernel consumes desk-level scenario P&L vectors (`full_curr_pnl`, `red_curr_pnl`, `red_hist_pnl`, `nmrf_pnl`, `hpl`, `rtpl`, `bt_pnl/var/es`); upstream full-revaluation pricing of derivatives sits outside its scope.
-- **DRC (MAR33.19–39):** Default Risk Charge (Monte Carlo obligor copula) is a separate regulatory pillar and is not bundled into this 16.2 KiB market-risk IMA kernel.
+1. **Calibration.** The first 500 dates through 2001-12-31 determine fixed peer groups and model coefficients. The focal industry receives 50%. Four equal-weight baskets of the remaining industries, sorted by increasing calibration volatility, receive 12.5% each. The five sleeves have assumed horizons of 10, 20, 40, 60 and 120 days. The reduced model projects the first two weighted sleeves onto the last three by least squares without an intercept. It reports singular values and rank, uses the minimum-norm solution for collinearity and suppresses unidentified coefficient errors.
+2. **Stress and scaling.** Compound each industry's returns over ten sessions before applying portfolio weights. Cumulative sleeve sums give the nested risk sets. ES averages the worst 2.5% of losses with fractional boundary weight and a zero floor. Combine squared bucket ES with weights 1, 1, 2, 2, 6 and take the square root. The 6,239 scenario dates per portfolio yield 305,711 portfolio-date observations. The earliest maximum over 250-scenario windows is scaled by `max(1, full_current / reduced_current)`. The example uses a single risk class.
+3. **Residual stress.** Each omitted sleeve's projection residual supplies a separate worst 250-scenario window. Both are treated as other NMRFs for illustration. Positive horizons use square-root scaling from ten days with a 20-day minimum. The kernel also accepts pre-scaled scenarios and separate idiosyncratic credit and equity inputs. It adds the three component charges as specified by [MAR33.17](https://www.bis.org/sites/default/files/committees/bcbs/basel-framework-images/MAR33_20220101_13.svg).
+4. **Attribution and backtesting.** Full and reduced one-day portfolio returns proxy HPL and RTPL over the final 250 sessions. The lagged empirical VaR and ES forecasts use the preceding 250 returns for each date. The CLI reports 99% and 97.5% exception counts, a desk-limit screen, Kupiec coverage, Christoffersen independence and joint coverage, asymptotic likelihood-ratio p-values, and Acerbi–Székely Z1/Z2 statistics at 99%. Z1 is undefined without exceptions. JSON uses null for undefined statistics.
+5. **Optional inference.** `--inference` reports coefficient standard errors for the calibration regressions. Options reported together are HC0–HC3, calendar-month CRV1–CRV3, Bartlett HAC with nine lags and a circular ten-session pairs bootstrap with 499 resamples and seed zero. These describe uncertainty in the projection coefficients.
 
-## Documentation & License
+## Limits
 
-- Architecture, wire protocol (`FIMA` v1), exit codes, and invariants: [docs/CODEBASE_LEDGER.md](docs/CODEBASE_LEDGER.md)
-- License: [MIT](LICENSE)
+[MAR32](https://www.bis.org/committees/bcbs/basel-framework/standard/mar/32/inforce/2023-01-01/published/2020-03-27) distinguishes bank-wide multipliers from desk eligibility. The example has one hypothetical series, no actual desk P&L and no supervisor-approved factor mapping. The multiplier fields use the bank-wide 250-day 99% table. Other window lengths or confidence levels are research settings.
+
+[MAR33](https://www.bis.org/committees/bcbs/basel-framework/standard/mar/33/inforce/2023-01-01/published/2020-06-05) requires additional evidence and aggregation. The example does not demonstrate reduced-set eligibility, actual non-modellability or idiosyncratic independence. Residual charges can overlap the full portfolio. The one-day capital fields exclude rolling averages, supervisory add-ons, default risk and standardised charges. They cannot be used as filed capital. The kernel consumes scenarios and does no derivative repricing. No ES test critical values are simulated.
+
+[MIT license](LICENSE) for code. See the [data manifest](data/MANIFEST.md) for source attribution.

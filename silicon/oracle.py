@@ -12,13 +12,13 @@ import time
 import numpy as np
 from scipy import stats
 
-from silicon.protocol import BatchConfig, BatchOutput, DeskInput, DeskResult, validate_config
+from silicon.protocol import BatchConfig, BatchOutput, DeskInput, DeskResult, validate_config, validate_values
 
 # BCBS MAR33.4 incremental liquidity-horizon variance weights:
 # LH = [10, 20, 40, 60, 120] => (LH_j - LH_{j-1}) / 10 = [1, 1, 2, 2, 6]
 LH_WEIGHTS = np.array([1.0, 1.0, 2.0, 2.0, 6.0], dtype=np.float64)
 
-# BCBS MAR33.42 Table 2: Backtesting plus-factors for 250-day 99% VaR exceptions
+# BCBS MAR32.9 Table 1: Backtesting plus-factors for 250-day 99% VaR exceptions
 # Base multiplier = 1.50; plus factor for 5..9 exceptions, capped at 0.50 for >= 10
 MAR33_PLUS_FACTOR = {
     0: 0.00,
@@ -42,7 +42,7 @@ def compute_es_acerbi_tasche(pnl: np.ndarray, alpha: float) -> float:
     n = pnl.shape[0]
     losses = np.sort(-pnl)[::-1]  # descending losses L_(0) >= L_(1) >= ... >= L_(n-1)
     m = (1.0 - alpha) * n
-    k = int(math.floor(m))
+    k = min(n - 1, int(math.floor(m)))
     if k <= 0:
         es = float(losses[0])
     else:
@@ -74,7 +74,6 @@ def _xlogx_ratio(k: int, n: int) -> float:
 def eval_desk_oracle(cfg: BatchConfig, desk: DeskInput) -> DeskResult:
     """Evaluate all 4 Basel III FRTB-IMA (MAR30-33) modules for a single desk using NumPy/SciPy."""
     w = cfg.window_len
-    h = cfg.hist_len
     stride = cfg.stress_stride
     alpha_es = cfg.es_alpha
     p_var = 1.0 - cfg.var_alpha
@@ -83,15 +82,31 @@ def eval_desk_oracle(cfg: BatchConfig, desk: DeskInput) -> DeskResult:
     es_fc, es_fc_buckets = compute_lh_es(desk.full_curr_pnl, alpha_es)
     es_rc, _ = compute_lh_es(desk.red_curr_pnl, alpha_es)
 
+    windows = np.lib.stride_tricks.sliding_window_view(desk.red_hist_pnl, w, axis=1)[:, ::stride]
+    mass = (1 - alpha_es) * w
+    k = min(int(mass), w - 1)
     best_es_rs = -1.0
     best_start = 0
-    for s in range(0, h - w + 1, stride):
-        es_win, _ = compute_lh_es(desk.red_hist_pnl[:, s : s + w], alpha_es)
-        if es_win > best_es_rs:
-            best_es_rs = es_win
-            best_start = s
+    # Bound partition scratch for longer histories and large custom windows.
+    block = max(1, 262144 // w)
+    for start in range(0, windows.shape[1], block):
+        sample = windows[:, start : start + block]
+        if k:
+            tail = np.partition(sample, k, axis=-1)[..., : k + 1]
+            tail.sort(axis=-1)
+            loss = -(tail[..., :k].sum(axis=-1) + (mass - k) * tail[..., k]) / mass
+        else:
+            loss = -sample.min(axis=-1)
+        b = np.maximum(loss, 0.0) ** 2
+        scores = np.sqrt((b[0] + 2 * b[2]) + (b[1] + 2 * b[3]) + 6 * b[4])
+        winner = int(scores.argmax())
+        if scores[winner] > best_es_rs:
+            best_es_rs = float(scores[winner])
+            best_start = (start + winner) * stride
 
-    fc_rc_ratio = (es_fc / es_rc) if es_rc > 0.0 else 0.0
+    if es_rc == 0 and (es_fc > 0 or best_es_rs > 0):
+        raise ValueError("cannot scale positive risk with zero reduced current ES")
+    fc_rc_ratio = max(1.0, es_fc / es_rc) if es_rc > 0 else 0.0
     es_scaled = best_es_rs * fc_rc_ratio
 
     class_sum = float(np.sum(np.maximum(desk.class_es, 0.0)))
@@ -126,20 +141,24 @@ def eval_desk_oracle(cfg: BatchConfig, desk: DeskInput) -> DeskResult:
     ses_idio_cr = math.sqrt(cr_sq)
     ses_idio_eq = math.sqrt(eq_sq)
     ses_other = math.sqrt(other_sq)
-    ses_total = math.sqrt(cr_sq + eq_sq + other_sq)
+    ses_total = ses_idio_cr + ses_idio_eq + ses_other
 
-    # --- Module 3: P&L Attribution Test (PLAT: Spearman + 2-Sample KS, MAR32.4-32.10) ---
+    # --- Module 3: P&L Attribution Test (PLAT: Spearman + 2-Sample KS, MAR32.34-32.42) ---
     hpl = desk.hpl
     rtpl = desk.rtpl
     if np.all(hpl == hpl[0]) or np.all(rtpl == rtpl[0]):
         pla_spearman = float("nan")
     else:
-        sp_res = stats.spearmanr(hpl, rtpl)
-        pla_spearman = float(max(-1.0, min(1.0, sp_res.statistic)))
+        ranks = stats.rankdata(np.stack((hpl, rtpl)), axis=1) - (w + 1) / 2
+        x, y = ranks
+        pla_spearman = float(np.clip((x @ y) / math.sqrt((x @ x) * (y @ y)), -1, 1))
 
-    ks_res = stats.ks_2samp(hpl, rtpl, method="exact")
-    pla_ks = float(ks_res.statistic)
-    pla_ks_num = int(round(pla_ks * w))
+    points = np.concatenate((hpl, rtpl))
+    delta = np.searchsorted(np.sort(hpl), points, side="right") - np.searchsorted(
+        np.sort(rtpl), points, side="right"
+    )
+    pla_ks_num = int(np.abs(delta).max())
+    pla_ks = pla_ks_num / w
 
     if math.isnan(pla_spearman) or pla_spearman < 0.70 or pla_ks > 0.12:
         pla_zone = 2  # Red
@@ -249,6 +268,7 @@ def eval_desk_oracle(cfg: BatchConfig, desk: DeskInput) -> DeskResult:
 def run_oracle(cfg: BatchConfig, desks: list[DeskInput]) -> BatchOutput:
     """Run the Python/NumPy/SciPy reference oracle on a full desk batch."""
     validate_config(cfg, len(desks))
+    validate_values(desks)
     t0 = time.perf_counter_ns()
     results = [eval_desk_oracle(cfg, d) for d in desks]
     t1 = time.perf_counter_ns()

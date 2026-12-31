@@ -128,7 +128,7 @@ def test_mar33_nmrf_ses_identities_and_20d_floor() -> None:
     """BCBS MAR33.16-17 NMRF SES: 20d LH floor, zero-corr idiosyncratic buckets, rho=0.6 bucket."""
     # 2 idio credit (3, 4 => L2=5), 2 idio equity (6, 8 => L2=10), 4 non-idio all equal to 10.0
     # Non-idio: sqrt(0.36 * 40^2 + 0.64 * 400) = sqrt(576 + 256) = sqrt(832)
-    # Total SES = sqrt(25 + 100 + 832) = sqrt(957)
+    # MAR33.17 adds the three charges: 5 + 10 + sqrt(832)
     w = 250
     cfg = BatchConfig(
         window_len=w,
@@ -162,11 +162,11 @@ def test_mar33_nmrf_ses_identities_and_20d_floor() -> None:
         assert r.ses_idio_cr == pytest.approx(5.0, abs=1e-13)
         assert r.ses_idio_eq == pytest.approx(10.0, abs=1e-13)
         assert r.ses_other == pytest.approx(math.sqrt(832.0), abs=1e-12)
-        assert r.ses_total == pytest.approx(math.sqrt(957.0), abs=1e-12)
+        assert r.ses_total == pytest.approx(15.0 + math.sqrt(832.0), abs=1e-12)
 
 
 def test_mar32_plat_identities_ties_and_zones() -> None:
-    """BCBS MAR32.4-10 PLAT: exact Spearman, KS, tie midranks, constant-series NaN -> Red."""
+    """BCBS MAR32.34-42 PLAT: exact Spearman, KS, tie midranks, constant-series NaN -> Red."""
     w = 250
     cfg = BatchConfig(window_len=w, hist_len=w)
     # Exact binary half-integers so -base is bit-identical to base[::-1] (zero IEEE-754 linspace asymmetry)
@@ -225,7 +225,7 @@ def test_mar32_plat_identities_ties_and_zones() -> None:
 
 
 def test_mar32_backtesting_kupiec_christoffersen_acerbi_and_multipliers() -> None:
-    """Verify exact Basel MAR33.42 multiplier table, Kupiec POF, Christoffersen IND/CC, Acerbi Z1/Z2."""
+    """Verify exact Basel MAR32.9 multiplier table, Kupiec POF, Christoffersen IND/CC, Acerbi Z1/Z2."""
     w = 250
     p = 0.01
     cfg = BatchConfig(window_len=w, hist_len=w, var_alpha=1.0 - p)

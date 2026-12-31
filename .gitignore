@@ -25,3 +25,9 @@ baselines/c/frtbima_c_scalar
 *.swp
 *.tmp
 *.bin
+
+.events.jsonl
+.last.md
+*.DONE
+*.log
+*.dta

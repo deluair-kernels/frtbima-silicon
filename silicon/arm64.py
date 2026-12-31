@@ -571,6 +571,9 @@ class Arm64Asm:
     def orr_v16b(self, vd: int, vn: int, vm: int) -> None:
         self.emit(0x4EA01C00 | (_check_vec(vm) << 16) | (_check_vec(vn) << 5) | _check_vec(vd))
 
+    def zip1_2d(self, vd: int, vn: int, vm: int) -> None:
+        self.emit(0x4EC03800 | (_check_vec(vm) << 16) | (_check_vec(vn) << 5) | _check_vec(vd))
+
     def dup_2d_elem0(self, vd: int, vn: int) -> None:
         self.emit(0x4E080400 | (_check_vec(vn) << 5) | _check_vec(vd))
 

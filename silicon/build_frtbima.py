@@ -6,9 +6,9 @@ zero codesign, zero libc/libm imports):
      rolling stress-window search, full/reduced-set scaling, and aggregate IMCC.
   2. Module 2 (MAR33.16-18): Non-Modellable Risk Factor (NMRF) Stress ES aggregation
      (idiosyncratic credit/equity zero-correlation + rho=0.6 non-idiosyncratic NEON reduction).
-  3. Module 3 (MAR32.4-10): P&L Attribution Test (PLAT) — midrank Spearman correlation
+  3. Module 3 (MAR32.34-42): P&L Attribution Test (PLAT), midrank Spearman correlation
      (NEON 2-wide Pearson), exact two-sample Kolmogorov-Smirnov walk, Green/Amber/Red zones.
-  4. Module 4 (MAR32.16-40 / MAR33.42): VaR/ES backtesting — NEON breach/ratio scan,
+  4. Module 4 (MAR32.16-40 / MAR32.9): VaR/ES backtesting, NEON breach/ratio scan,
      Basel traffic-light multiplier, Kupiec POF, Christoffersen IND/CC, Acerbi-Szekely Z1/Z2.
 """
 
@@ -67,7 +67,7 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_f64_const("c_twenty", 20.0)
     asm.add_f64_const("c_036", 0.36)
     asm.add_f64_const("c_064", 0.64)
-    # PLAT traffic-light thresholds (BCBS MAR32.7)
+    # PLAT traffic-light thresholds (BCBS MAR32.40)
     asm.add_f64_const("c_pla_sp_red", 0.70)
     asm.add_f64_const("c_pla_sp_grn", 0.80)
     asm.add_f64_const("c_pla_ks_grn", 0.09)
@@ -83,13 +83,13 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_u64_const("c_ln2_lo", 0x3DEA39EF35793C76)
     for k in (3, 5, 7, 9, 11, 13, 15, 17, 19):
         asm.add_f64_const(f"c_inv{k}", 1.0 / float(k))
-    # BCBS MAR33.42 Table 2 multiplier table for 0..10+ exceptions
+    # BCBS MAR32.9 Table 1 multiplier table for 0..10+ exceptions
     mults = [1.50, 1.50, 1.50, 1.50, 1.50, 1.70, 1.76, 1.83, 1.88, 1.92, 2.00]
     asm.add_rodata("c_mar33_mult", b"".join(struct.pack("<d", v) for v in mults), align=8)
 
 
 def _emit_ln_f64(asm: Arm64Asm) -> None:
-    """Leaf subroutine `_ln_f64`: D0 = ln(D0) for D0 > 0 (< 1 ULP, zero libm).
+    """Leaf subroutine `_ln_f64`: D0 = ln(D0) for D0 > 0 (zero libm).
 
     Clobbers: x9, x10, x11, d1..d7. Preserves all callee-saved regs and x0..x8.
     """
@@ -197,6 +197,7 @@ def _emit_es_one_bucket(asm: Arm64Asm) -> None:
     asm.cmp_imm(6, 6)
     asm.b_cond("ne", "_es_check_topk31")
 
+    asm.label("_scan_seven")
     asm.mov(14, LR)  # save return address in scratch x14 (leaf-compatible)
     asm.ldr_d_lit(20, "c_pos_inf")
     asm.fmov_d(21, 20)
@@ -809,7 +810,7 @@ def _emit_assign_midranks(asm: Arm64Asm) -> None:
 
 
 def _emit_eval_plat(asm: Arm64Asm) -> None:
-    """Subroutine `_eval_plat`: PLAT Spearman (NEON Pearson), 2-Sample KS, and MAR32.7 Zone.
+    """Subroutine `_eval_plat`: PLAT Spearman (NEON Pearson), 2-Sample KS, and MAR32.40 Zone.
 
     Input: x0=hpl, x1=rtpl, x2=W, x3=pairs_h, x4=pairs_r, x5=rank_h, x6=rank_r, x7=out_desk_ptr
     """
@@ -987,7 +988,7 @@ def _emit_eval_plat(asm: Arm64Asm) -> None:
     asm.ucvtf_d_x(2, 2)
     asm.fdiv_d(7, 7, 2)
 
-    # 6. MAR32.7 Traffic-Light Zone: 0=Green, 1=Amber, 2=Red
+    # 6. MAR32.40 Traffic-Light Zone: 0=Green, 1=Amber, 2=Red
     asm.movz(11, 2)  # default Red
     asm.fcmp_d(6, 6)  # NaN check on spearman
     asm.b_cond("vs", "_pla_zone_store")
@@ -1150,7 +1151,7 @@ def _emit_eval_backtest(asm: Arm64Asm) -> None:
     asm.str(9, SP, 72)
     asm.str_d(0, SP, 80)
 
-    # Basel MAR32.19 zone & MAR33.42 multiplier
+    # Basel MAR32.9 zone and multiplier
     asm.movz(12, 2)  # Red
     asm.cmp_imm(5, 9)
     asm.b_cond("hi", "_bt_z_done")
@@ -1368,6 +1369,67 @@ def _emit_neon_sum_sq(asm: Arm64Asm) -> None:
     asm.ret()
 
 
+def _emit_daily_stress(asm: Arm64Asm) -> None:
+    """Stride one with six full tail observations. Keep cutoffs and ES in registers."""
+    asm.cmp_imm(25, 1)
+    asm.b_cond("ne", "_stress_generic")
+    asm.ucvtf_d_x(2, 23)
+    asm.ldr_d(0, SP, STK_Q_ES)
+    asm.fmul_d(2, 2, 0)  # tail mass, preserved by _scan_seven
+    asm.fcvtms_x_d(6, 2)
+    asm.cmp_imm(6, 6)
+    asm.b_cond("ne", "_stress_generic")
+    asm.mov(1, 23)
+    asm.sub(13, 24, 23)  # last valid start
+    asm.movz(16, 0)
+    asm.ldr_d_lit(14, "c_neg_one")
+    asm.label("_daily_window")
+    asm.add(17, 26, 16, shift_lsl=3)
+    for j in range(5):
+        # Removing a value equal to the seventh order statistic can change ES.
+        # Identical entering and leaving values preserve the whole multiset.
+        scan, keep = f"_scan_{j}", f"_keep_{j}"
+        asm.cbz(16, scan)
+        asm.sub_imm(0, 17, 8)
+        asm.ldr_d(3, 0, 0)
+        asm.ldr_d_reg_lsl3(4, 0, 23)
+        asm.fmin_d(5, 3, 4)
+        asm.fcmp_d(5, 8 + j)
+        asm.b_cond("gt", keep)
+        asm.fcmp_d(3, 4)
+        asm.b_cond("eq", keep)
+        asm.label(scan)
+        asm.mov(0, 17)
+        asm.bl("_scan_seven")
+        asm.fmov_d(8 + j, 26)
+        asm.fmov_d(27 + j, 0)
+        asm.label(keep)
+        if j < 4:
+            asm.add(17, 17, 24, shift_lsl=3)
+
+    asm.zip1_2d(0, 27, 28)
+    asm.zip1_2d(1, 29, 30)
+    asm.fmul_2d(0, 0, 0)
+    asm.fmul_2d(1, 1, 1)
+    asm.ldr_q_lit(4, "c_two_2d")
+    asm.fmla_2d(0, 1, 4)
+    asm.faddp_d(0, 0)
+    asm.fmul_d(3, 31, 31)
+    asm.ldr_d_lit(5, "c_six")
+    asm.fmadd_d(0, 3, 5, 0)
+    asm.fsqrt_d(0, 0)
+    asm.fcmp_d(0, 14)
+    asm.b_cond("le", "_daily_next")
+    asm.fmov_d(14, 0)
+    asm.str(16, 27, 40)
+    asm.label("_daily_next")
+    asm.add_imm(16, 16, 1)
+    asm.cmp(16, 13)
+    asm.b_cond("ls", "_daily_window")
+    asm.str_d(14, SP, STK_SCRATCH1)
+    asm.b("_stress_win_done")
+
+
 def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     """Emit the complete standalone signed Apple Silicon ARM64+NEON Mach-O binary."""
     asm = Arm64Asm()
@@ -1485,6 +1547,9 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     # q_es = 1.0 - es_alpha, p_var = 1.0 - var_alpha
     asm.fsub_d(3, 2, 0)
     asm.fsub_d(4, 2, 1)
+    for reg in (3, 4):
+        asm.fcmp_d(reg, 2)
+        asm.b_cond("hs", "_bad_input")
     asm.str_d(3, SP, STK_Q_ES)
     asm.str_d(4, SP, STK_P_VAR)
 
@@ -1496,6 +1561,17 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.madd(5, 6, 24, 5)
     asm.add_imm(5, 5, 5)
     asm.add_imm(7, 3, 1)  # 1 + M
+    # Bound both products by the mapped payload before multiplying.
+    asm.ldr(8, SP, STK_IN_SIZE)
+    asm.sub_imm(8, 8, 64)
+    asm.lsr_imm(8, 8, 3)
+    asm.udiv(8, 8, 22)
+    asm.cmp(8, 5)
+    asm.b_cond("lo", "_bad_input")
+    asm.sub(8, 8, 5)
+    asm.udiv(8, 8, 7)
+    asm.cmp(8, 4)
+    asm.b_cond("lo", "_bad_input")
     asm.madd(5, 4, 7, 5)  # per_desk_doubles
     asm.lsl_imm(5, 5, 3)  # per_desk_bytes
     asm.str(5, SP, STK_PER_DESK)
@@ -1505,6 +1581,7 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.ldr(7, SP, STK_IN_SIZE)
     asm.cmp(7, 6)
     asm.b_cond("eq", "_hdr_size_ok")
+    asm.label("_bad_input")
     emit_exit(asm, 3)
     asm.label("_hdr_size_ok")
 
@@ -1591,27 +1668,6 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.cmp(28, 22)
     asm.b_cond("hs", "_desks_done")
 
-    # Save cur_in in a temporary cursor x19? Wait: x19 is in_base (no longer needed inside loop
-    # except never! Actually keep x19=in_base untouched; advance a local pointer via x26!).
-    # Wait: compute desk section pointers cleanly from x26 as we walk each module!
-    # Let's keep x26 = start of current desk, advance at end by STK_PER_DESK,
-    # and store rolling field cursor in x19? Better: keep x19 untouched, use stack or x26 directly!
-    # Actually we only ever need `cur_in` to step forward through the desk's contiguous arrays,
-    # and at end of desk `cur_in` lands EXACTLY on the start of the next desk!
-    # Let's verify:
-    #   1. full_curr_pnl: 5 * W * 8 bytes
-    #   2. red_curr_pnl:  5 * W * 8 bytes
-    #   3. red_hist_pnl:  5 * H * 8 bytes
-    #   4. class_es:      5 * 8 = 40 bytes
-    #   5. nmrf_lh_days:  N_nmrf * 8 bytes
-    #   6. nmrf_pnl:      N_nmrf * M * 8 bytes
-    #   7. hpl:           W * 8 bytes
-    #   8. rtpl:          W * 8 bytes
-    #   9. bt_pnl:        W * 8 bytes
-    #  10. bt_var:        W * 8 bytes
-    #  11. bt_es:         W * 8 bytes
-    # Stepping `x26` forward cleanly through these 11 contiguous sections has ZERO pointer math bugs!
-
     # ---- MODULE 1: Multi-Horizon Liquidity-Adjusted ES (MAR33.4-15) ----
     # 1a. Full-set Current ES (also writes buckets b0..b4 to cur_out + 48)
     asm.mov(0, 26)
@@ -1640,6 +1696,8 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.madd(26, 23, 0, 26)
 
     # 1c. Rolling Stress-Window Search over red_hist_pnl [5 x H]
+    _emit_daily_stress(asm)
+    asm.label("_stress_generic")
     # Use stack scratch [SP+STK_SCRATCH0] = s_cur, [SP+STK_SCRATCH1] = best_es_rs (-1.0)
     asm.ldr_d_lit(0, "c_neg_one")
     asm.str_d(0, SP, STK_SCRATCH1)
@@ -1686,10 +1744,16 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.str_d(2, 27, 16)        # out.es_rs
     asm.fcmp_d_zero(1)
     asm.b_cond("gt", "_m1_ratio_ok")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_bad_input")
+    asm.fcmp_d_zero(2)
+    asm.b_cond("gt", "_bad_input")
     asm.movi_2d_zero(3)
     asm.b("_m1_ratio_done")
     asm.label("_m1_ratio_ok")
     asm.fdiv_d(3, 0, 1)         # ratio = es_fc / es_rc
+    asm.ldr_d_lit(5, "c_one")
+    asm.fmax_d(3, 3, 5)
     asm.label("_m1_ratio_done")
     asm.str_d(3, 27, 88)        # out.fc_rc_ratio
     asm.fmul_d(4, 2, 3)         # es_scaled = es_rs * ratio
@@ -1779,7 +1843,6 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.ldr(0, SP, STK_PTR_NMRF)
     asm.ldr(1, SP, STK_N_CR)
     asm.bl("_neon_sum_sq")      # d1 = cr_sq
-    asm.str_d(1, SP, STK_SCRATCH0)
     asm.fsqrt_d(2, 1)
     asm.str_d(2, 27, 104)       # out.ses_idio_cr
 
@@ -1789,7 +1852,6 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.add(0, 0, 2, shift_lsl=3)
     asm.ldr(1, SP, STK_N_EQ)
     asm.bl("_neon_sum_sq")      # d1 = eq_sq
-    asm.str_d(1, SP, STK_SCRATCH1)
     asm.fsqrt_d(2, 1)
     asm.str_d(2, 27, 112)       # out.ses_idio_eq
 
@@ -1809,12 +1871,10 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.fsqrt_d(2, 0)
     asm.str_d(2, 27, 120)       # out.ses_other
 
-    # Total SES = sqrt(cr_sq + eq_sq + other_sq)
-    asm.ldr_d(1, SP, STK_SCRATCH0)
-    asm.ldr_d(2, SP, STK_SCRATCH1)
+    # MAR33.17 adds the three separately rooted charges.
+    asm.ldp_d(0, 1, 27, 104)
     asm.fadd_d(0, 0, 1)
     asm.fadd_d(0, 0, 2)
-    asm.fsqrt_d(0, 0)
     asm.str_d(0, 27, 96)        # out.ses_total
     asm.b("_m3_plat")
 
@@ -1823,7 +1883,7 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.str_q(0, 27, 96)        # ses_total = 0, ses_idio_cr = 0
     asm.str_q(0, 27, 112)       # ses_idio_eq = 0, ses_other = 0
 
-    # ---- MODULE 3: P&L Attribution Test (PLAT, MAR32.4-10) ----
+    # ---- MODULE 3: P&L Attribution Test (PLAT, MAR32.34-42) ----
     asm.label("_m3_plat")
     asm.mov(0, 26)                  # hpl
     asm.add(1, 26, 23, shift_lsl=3)  # rtpl
@@ -1849,7 +1909,7 @@ def build_frtbima_binary(out_path: pathlib.Path) -> dict[str, str | int]:
     asm.add(26, 26, 23, shift_lsl=3)
     asm.add(26, 26, 23, shift_lsl=4)
 
-    # ---- Combined FRTB-IMA Capital Summary (MAR33.41) ----
+    # ---- One-day IMCC and SES diagnostics, excluding rolling capital and DRC ----
     asm.ldr_d(1, 27, 32)  # imcc
     asm.ldr_d(2, 27, 96)  # ses_total
     asm.fmadd_d(3, 0, 1, 2)  # total_ima_capital = bt_mult * imcc + ses_total
